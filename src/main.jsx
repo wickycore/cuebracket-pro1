@@ -11,10 +11,25 @@ const uid = () => Math.random().toString(36).slice(2, 10);
 const slugify = (s) => s.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '-' + uid();
 const shuffle = (arr) => [...arr].sort(() => Math.random() - 0.5);
 
-function makeSingleMatches(players, raceTo) {
-  const list = shuffle(players).map((name) => ({ name }));
-  const size = Math.pow(2, Math.ceil(Math.log2(list.length)));
-  while (list.length < size) list.push({ name: 'BYE' });
+function makeSingleMatches(players, raceTo, bracketSize = 'auto') {
+  const playerNames = shuffle(players);
+  const autoSize = Math.pow(2, Math.ceil(Math.log2(playerNames.length)));
+  let size = bracketSize === 'auto' ? autoSize : Number(bracketSize);
+  if (!size || size < playerNames.length) size = autoSize;
+
+  // Build first round without freezing the page: pair real players with BYEs first,
+  // then pair the remaining players. This avoids many BYE-vs-BYE blocks.
+  const pairs = [];
+  let byes = size - playerNames.length;
+  while (byes > 0 && playerNames.length) {
+    pairs.push([{ name: playerNames.shift() }, { name: 'BYE' }]);
+    byes--;
+  }
+  while (playerNames.length) {
+    pairs.push([{ name: playerNames.shift() || 'BYE' }, { name: playerNames.shift() || 'BYE' }]);
+  }
+  while (pairs.length < size / 2) pairs.push([{ name: 'BYE' }, { name: 'BYE' }]);
+  const list = pairs.flat();
   const rounds = Math.log2(size);
   const matches = [];
   let matchNo = 1;
@@ -30,8 +45,8 @@ function makeSingleMatches(players, raceTo) {
   return autoAdvance(matches, 'single');
 }
 
-function makeDoubleMatches(players, raceTo) {
-  const matches = makeSingleMatches(players, raceTo).map(m => ({ ...m, bracket: 'winners' }));
+function makeDoubleMatches(players, raceTo, bracketSize = 'auto') {
+  const matches = makeSingleMatches(players, raceTo, bracketSize).map(m => ({ ...m, bracket: 'winners' }));
   const maxRound = Math.max(...matches.map(m => m.round));
   let matchNo = Math.max(...matches.map(m => m.match_no)) + 1;
   for (let r = 1; r <= Math.max(1, maxRound * 2 - 2); r++) {
@@ -43,41 +58,64 @@ function makeDoubleMatches(players, raceTo) {
 }
 
 function putPlayer(match, player) {
-  if (!player || player === 'BYE') return match;
-  if (match.p1 === 'TBD') return { ...match, p1: player };
-  if (match.p2 === 'TBD') return { ...match, p2: player };
-  return match;
+  if (!player || player === 'BYE' || player === 'TBD') return { match, changed: false };
+  if (match.p1 === player || match.p2 === player) return { match, changed: false };
+  if (match.p1 === 'TBD' || match.p1 === '') return { match: { ...match, p1: player }, changed: true };
+  if (match.p2 === 'TBD' || match.p2 === '') return { match: { ...match, p2: player }, changed: true };
+  return { match, changed: false };
 }
+
+function applyPlayer(target, player) {
+  const result = putPlayer(target, player);
+  if (result.changed) Object.assign(target, result.match);
+  return result.changed;
+}
+
+function firstOpenLosersMatch(copy, player) {
+  return copy
+    .filter(x => x.bracket === 'losers')
+    .sort((a,b) => a.round - b.round || a.position - b.position)
+    .find(x => ![x.p1, x.p2].includes(player) && (x.p1 === 'TBD' || x.p2 === 'TBD' || x.p1 === '' || x.p2 === ''));
+}
+
 function autoAdvance(matches, type) {
-  let changed = true;
   let copy = matches.map(m => ({...m}));
-  while (changed) {
+  let loops = 0;
+  let changed = true;
+
+  while (changed && loops < 50) {
     changed = false;
-    copy.forEach(m => {
-      if (m.status === 'done' && m.winner) {
-        if (m.bracket === 'winners') {
-          const next = copy.find(x => x.bracket === 'winners' && x.round === m.round + 1 && x.position === Math.floor(m.position / 2));
-          if (next && ![next.p1,next.p2].includes(m.winner)) {
-            const updated = putPlayer(next, m.winner); Object.assign(next, updated); changed = true;
+    loops++;
+
+    for (const m of copy) {
+      if (m.status !== 'done' || !m.winner) continue;
+
+      if (m.bracket === 'winners') {
+        const next = copy.find(x => x.bracket === 'winners' && x.round === m.round + 1 && x.position === Math.floor(m.position / 2));
+        if (next && applyPlayer(next, m.winner)) changed = true;
+
+        if (type === 'double') {
+          const loser = m.winner === m.p1 ? m.p2 : m.p1;
+          if (loser && loser !== 'TBD' && loser !== 'BYE') {
+            const lb = firstOpenLosersMatch(copy, loser);
+            if (lb && applyPlayer(lb, loser)) changed = true;
           }
-          if (type === 'double') {
-            const loser = m.winner === m.p1 ? m.p2 : m.p1;
-            const lb = copy.find(x => x.bracket === 'losers' && x.p1 === 'TBD' || x.bracket === 'losers' && x.p2 === 'TBD');
-            if (lb && loser && loser !== 'TBD' && loser !== 'BYE' && ![lb.p1,lb.p2].includes(loser)) { Object.assign(lb, putPlayer(lb, loser)); changed = true; }
-          }
-        } else if (m.bracket === 'losers') {
-          const next = copy.find(x => x.bracket === 'losers' && x.round === m.round + 1 && x.position === Math.floor(m.position / 2));
-          if (next && ![next.p1,next.p2].includes(m.winner)) { Object.assign(next, putPlayer(next, m.winner)); changed = true; }
         }
       }
-    });
+
+      if (m.bracket === 'losers') {
+        const next = copy.find(x => x.bracket === 'losers' && x.round === m.round + 1 && x.position === Math.floor(m.position / 2));
+        if (next && applyPlayer(next, m.winner)) changed = true;
+      }
+    }
   }
+
   const wf = copy.filter(x => x.bracket === 'winners').sort((a,b)=>b.round-a.round)[0];
   const lf = copy.filter(x => x.bracket === 'losers').sort((a,b)=>b.round-a.round)[0];
   const gf = copy.find(x => x.bracket === 'grand');
   if (gf) {
-    if (wf?.winner && ![gf.p1,gf.p2].includes(wf.winner)) Object.assign(gf, putPlayer(gf, wf.winner));
-    if (lf?.winner && ![gf.p1,gf.p2].includes(lf.winner)) Object.assign(gf, putPlayer(gf, lf.winner));
+    if (wf?.winner) applyPlayer(gf, wf.winner);
+    if (lf?.winner) applyPlayer(gf, lf.winner);
   }
   return copy;
 }
@@ -117,12 +155,12 @@ function App() {
     const fd = new FormData(e.currentTarget);
     const names = fd.get('players').split('\n').map(x=>x.trim()).filter(Boolean);
     if(names.length < 4) return alert('Add at least 4 players');
-    const type = fd.get('type'); const raceTo = Number(fd.get('raceTo') || 5);
+    const type = fd.get('type'); const raceTo = Number(fd.get('raceTo') || 5); const bracketSize = fd.get('bracketSize') || 'auto';
     const slug = slugify(fd.get('name'));
     const admin_key = uid()+uid();
     const { data:t, error } = await supabase.from('tournaments').insert({ name: fd.get('name'), slug, type, race_to: raceTo, admin_key, status:'live' }).select().single();
     if(error) return alert(error.message);
-    const newMatches = type === 'double' ? makeDoubleMatches(names, raceTo) : makeSingleMatches(names, raceTo);
+    const newMatches = type === 'double' ? makeDoubleMatches(names, raceTo, bracketSize) : makeSingleMatches(names, raceTo, bracketSize);
     await supabase.from('matches').insert(newMatches.map(m => ({...m, tournament_id:t.id})));
     await loadTournaments(); location.hash = `#/admin/${slug}/${admin_key}`;
   }
@@ -147,7 +185,7 @@ function App() {
   </div>
 }
 function TournamentList({tournaments}){ return <main><h1>Live Tournaments</h1><div className="grid">{tournaments.map(t=><a className="card" href={`#/t/${t.slug}`} key={t.id}><h2>{t.name}</h2><p>{t.type} elimination · Race to {t.race_to}</p><span>{t.status}</span></a>)}</div><a className="btn" href="#/new">+ Create Tournament</a></main> }
-function CreateForm({onSubmit}){ return <main><h1>Create Tournament</h1><form className="panel" onSubmit={onSubmit}><label>Name<input name="name" defaultValue="Kasarani Open" required/></label><label>Type<select name="type"><option value="single">Single Life</option><option value="double">Double Life</option></select></label><label>Race To<input name="raceTo" type="number" defaultValue="5" min="1"/></label><label>Players<textarea name="players" rows="10" defaultValue={'Wicky\nGM\nSam\nBen\nCher\nMaina\nSt\nAlex'} /></label><button className="btn">Generate Random Draw</button></form></main> }
+function CreateForm({onSubmit}){ return <main><h1>Create Tournament</h1><form className="panel" onSubmit={onSubmit}><label>Name<input name="name" defaultValue="Kasarani Open" required/></label><label>Type<select name="type"><option value="single">Single Life</option><option value="double">Double Life</option></select></label><label>Race To<input name="raceTo" type="number" defaultValue="5" min="1"/></label><label>Bracket Number / Size<select name="bracketSize"><option value="auto">Auto</option><option value="4">4 Players</option><option value="8">8 Players</option><option value="16">16 Players</option><option value="32">32 Players</option><option value="64">64 Players</option><option value="128">128 Players</option></select></label><p className="hint">Pick Auto for normal use, or force 4/8/16/32/64/128 bracket slots.</p><label>Players<textarea name="players" rows="10" defaultValue={'Wicky\nGM\nSam\nBen\nCher\nMaina\nSt\nAlex'} /></label><button className="btn">Generate Random Draw</button></form></main> }
 function TournamentPage({active,matches,isAdmin,loading,saveScore}){
  const [size,setSize]=useState('normal');
  if(loading) return <main>Loading...</main>; if(!active) return <main>Not found</main>;
